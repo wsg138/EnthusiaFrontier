@@ -109,10 +109,10 @@ public final class BukkitCleanupCoordinator implements AutoCloseable {
     }
 
     private void scheduleScan() {
-        scheduleScan(false);
+        launchScan(false);
     }
 
-    private void scheduleScan(boolean reclaimOnly) {
+    private void launchScan(boolean reclaimOnly) {
         if (safetyLatch.isTripped() || !scanRunning.compareAndSet(false, true)) {
             return;
         }
@@ -241,7 +241,7 @@ public final class BukkitCleanupCoordinator implements AutoCloseable {
             // Drain old snapshots first; otherwise their keys would hide candidates from the refresh.
             scheduleReclaimRefresh();
         } else {
-            scheduleScan(true);
+            launchScan(true);
         }
     }
 
