@@ -1,11 +1,11 @@
 package net.enthusia.frontier.adapter.paper;
 
 import java.lang.reflect.Method;
-import java.nio.file.Files;
-import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
@@ -124,40 +124,81 @@ public final class MoonriseStorageReclaimAdapter implements StorageReclaimPort {
     }
 
     @Override
-    public RegionReclaimResult reclaimEmptyRegion(String worldName, RegionKey region) throws Exception {
-        World world = requireWorld(worldName, region.worldUuid());
-        Object level = getHandle(world);
-        boolean deletedAny = false;
-        for (StorageType type : storageTypes) {
-            Path folder = world.getWorldFolder().toPath().resolve(type.directory());
-            if (McaRegionFileInspector.hasAlternativeContainer(folder, region.x(), region.z())) {
-                return RegionReclaimResult.UNSUPPORTED;
-            }
-            Path regionFile = folder.resolve(McaRegionFileInspector.regionName(region.x(), region.z()));
-            if (!Files.exists(regionFile, LinkOption.NOFOLLOW_LINKS)) {
-                if (!McaRegionFileInspector.isCompletelyEmpty(folder, regionFile, region.x(), region.z())) {
-                    return RegionReclaimResult.NOT_EMPTY;
-                }
-                continue;
-            }
+    public RegionReclaimResult reclaimEmptyRegion(String worldName, RegionKey region) {
+        // Do not let callers fall back to a synchronous directory scan.
+        return RegionReclaimResult.DEFERRED_CHANGED;
+    }
 
-            Object controller = getControllerFor.invoke(null, level, type.token());
-            Object cache = getCache.invoke(controller);
-            synchronized (cache) {
-                int representativeChunkX = region.x() << 5;
-                int representativeChunkZ = region.z() << 5;
-                if (getRegionFileIfLoaded.invoke(cache, representativeChunkX, representativeChunkZ) != null) {
-                    return RegionReclaimResult.DEFERRED_OPEN;
-                }
-                if (!McaRegionFileInspector.isCompletelyEmpty(folder, regionFile, region.x(), region.z())) {
-                    return RegionReclaimResult.NOT_EMPTY;
-                }
-                if (Files.deleteIfExists(regionFile)) {
-                    deletedAny = true;
+    @Override
+    public PreparedRegionReclaim prepareRegionReclaims(Path worldFolder, List<RegionKey> candidates) throws Exception {
+        Path worldPath = worldFolder.toAbsolutePath().normalize();
+        List<Map<RegionKey, RegionDirectorySnapshot.Inspection>> inspected = new ArrayList<>(storageTypes.length);
+        for (StorageType type : storageTypes) {
+            inspected.add(RegionDirectorySnapshot.inspect(worldPath.resolve(type.directory()), candidates));
+        }
+        List<Map<RegionKey, RegionDirectorySnapshot.Inspection>> snapshots = List.copyOf(inspected);
+        return (worldName, region) -> reclaimPrepared(worldName, region, worldPath, snapshots);
+    }
+
+    private RegionReclaimResult reclaimPrepared(
+            String worldName, RegionKey region, Path expectedPath,
+            List<Map<RegionKey, RegionDirectorySnapshot.Inspection>> snapshots) throws Exception {
+        if (!Bukkit.isPrimaryThread()) {
+            throw new IllegalStateException("physical reclaim must commit on the server thread");
+        }
+        World world = requireWorld(worldName, region.worldUuid());
+        if (!expectedPath.equals(world.getWorldFolder().toPath().toAbsolutePath().normalize())) {
+            return RegionReclaimResult.DEFERRED_CHANGED;
+        }
+        List<RegionDirectorySnapshot.Inspection> stores = new ArrayList<>(storageTypes.length);
+        for (Map<RegionKey, RegionDirectorySnapshot.Inspection> snapshot : snapshots) {
+            RegionDirectorySnapshot.Inspection store = snapshot.get(region);
+            if (store == null || store.blocker() == RegionReclaimResult.DEFERRED_CHANGED
+                    || !store.directoryUnchanged()) {
+                return RegionReclaimResult.DEFERRED_CHANGED;
+            }
+            if (store.blocker() != null) {
+                return store.blocker();
+            }
+            stores.add(store);
+        }
+        int firstChunkX = region.x() << 5;
+        int firstChunkZ = region.z() << 5;
+        if (stores.stream().anyMatch(RegionDirectorySnapshot.Inspection::fileWasPresent)) {
+            for (int dx = 0; dx < 32; dx++) {
+                for (int dz = 0; dz < 32; dz++) {
+                    if (world.isChunkLoaded(firstChunkX + dx, firstChunkZ + dz)) {
+                        return RegionReclaimResult.DEFERRED_OPEN;
+                    }
                 }
             }
         }
-        return deletedAny ? RegionReclaimResult.RECLAIMED : RegionReclaimResult.ABSENT;
+        Object level = getHandle(world);
+        Object[] caches = new Object[storageTypes.length];
+        for (int i = 0; i < storageTypes.length; i++) {
+            Object controller = getControllerFor.invoke(null, level, storageTypes[i].token());
+            caches[i] = getCache.invoke(controller);
+        }
+        return lockAndReclaim(caches, 0, stores, firstChunkX, firstChunkZ);
+    }
+
+    private RegionReclaimResult lockAndReclaim(
+            Object[] caches, int depth, List<RegionDirectorySnapshot.Inspection> stores,
+            int firstChunkX, int firstChunkZ) throws Exception {
+        if (depth < caches.length) {
+            synchronized (caches[depth]) {
+                return lockAndReclaim(caches, depth + 1, stores, firstChunkX, firstChunkZ);
+            }
+        }
+
+        // Moonrise acquires one storage monitor for its cache operations. Hold all three in a
+        // fixed order so that a blocked later store cannot leave an earlier store unlinked.
+        for (Object cache : caches) {
+            if (getRegionFileIfLoaded.invoke(cache, firstChunkX, firstChunkZ) != null) {
+                return RegionReclaimResult.DEFERRED_OPEN;
+            }
+        }
+        return RegionDirectorySnapshot.reclaimUnderStorageLocks(stores);
     }
 
     @Override

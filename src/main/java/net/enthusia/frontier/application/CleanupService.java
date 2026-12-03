@@ -1,7 +1,9 @@
 package net.enthusia.frontier.application;
 
+import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Instant;
+import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.function.Consumer;
@@ -108,7 +110,17 @@ public final class CleanupService {
         return CleanupResult.CLEARED;
     }
 
+    public StorageReclaimPort.PreparedRegionReclaim prepareRegionReclaims(Path folder, List<RegionKey> candidates)
+            throws Exception {
+        return storage.prepareRegionReclaims(folder, candidates);
+    }
+
     public RegionReclaimResult reclaim(String worldName, RegionKey region) throws Exception {
+        return reclaim(worldName, region, storage::reclaimEmptyRegion);
+    }
+
+    public RegionReclaimResult reclaim(
+            String worldName, RegionKey region, StorageReclaimPort.PreparedRegionReclaim prepared) throws Exception {
         Objects.requireNonNull(worldName, "worldName");
         Objects.requireNonNull(region, "region");
         if (safetyLatch.isTripped()) {
@@ -123,7 +135,7 @@ public final class CleanupService {
             auditRegion(worldName, region, RegionReclaimResult.UNSUPPORTED, "physical_reclaim_disabled");
             return RegionReclaimResult.UNSUPPORTED;
         }
-        RegionReclaimResult result = storage.reclaimEmptyRegion(worldName, region);
+        RegionReclaimResult result = prepared.reclaim(worldName, region);
         auditRegion(worldName, region, result, "storage_adapter");
         return result;
     }

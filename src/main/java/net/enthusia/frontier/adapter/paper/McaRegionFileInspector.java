@@ -25,6 +25,16 @@ public final class McaRegionFileInspector {
     private McaRegionFileInspector() {
     }
 
+    static boolean hasEmptyLocationTable(Path regionFile) throws IOException {
+        ByteBuffer table = readLocationTable(regionFile);
+        while (table.hasRemaining()) {
+            if (table.getInt() != 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     public static boolean containsChunk(Path regionFile, int chunkX, int chunkZ) throws IOException {
         if (!Files.exists(regionFile, LinkOption.NOFOLLOW_LINKS)) {
             return false;
@@ -87,7 +97,7 @@ public final class McaRegionFileInspector {
             throw new IOException("region container is not a valid regular MCA file");
         }
         ByteBuffer header = ByteBuffer.allocate(LOCATION_TABLE_BYTES).order(ByteOrder.BIG_ENDIAN);
-        try (FileChannel channel = FileChannel.open(regionFile, StandardOpenOption.READ)) {
+        try (FileChannel channel = FileChannel.open(regionFile, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)) {
             while (header.hasRemaining()) {
                 if (channel.read(header) < 0) {
                     throw new IOException("truncated MCA location table");

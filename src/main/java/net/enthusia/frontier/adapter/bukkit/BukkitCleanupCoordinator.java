@@ -1,5 +1,6 @@
 package net.enthusia.frontier.adapter.bukkit;
 
+import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -19,6 +20,7 @@ import net.enthusia.frontier.application.CleanupService;
 import net.enthusia.frontier.application.FrontierRepository;
 import net.enthusia.frontier.application.RegionReclaimResult;
 import net.enthusia.frontier.application.SafetyLatch;
+import net.enthusia.frontier.application.StorageReclaimPort.PreparedRegionReclaim;
 import net.enthusia.frontier.config.CleanupSettings;
 import net.enthusia.frontier.domain.ChunkKey;
 import net.enthusia.frontier.domain.RegionKey;
@@ -28,6 +30,8 @@ import org.bukkit.scheduler.BukkitTask;
 
 /** Bounded scheduler adapter: async SQLite scans, sync world/storage mutations. */
 public final class BukkitCleanupCoordinator implements AutoCloseable {
+    // Let the storage metadata settle after our own unlink before refreshing its old snapshots.
+    private static final long RECLAIM_REFRESH_TICKS = 60L;
     private final JavaPlugin plugin;
     private final CleanupSettings settings;
     private final Set<String> managedWorldNames;
@@ -45,6 +49,7 @@ public final class BukkitCleanupCoordinator implements AutoCloseable {
     private final AtomicLong deferred = new AtomicLong();
     private BukkitTask scanTask;
     private BukkitTask workerTask;
+    private BukkitTask reclaimRefreshTask;
 
     public BukkitCleanupCoordinator(
             JavaPlugin plugin,
@@ -93,6 +98,10 @@ public final class BukkitCleanupCoordinator implements AutoCloseable {
             workerTask.cancel();
             workerTask = null;
         }
+        if (reclaimRefreshTask != null) {
+            reclaimRefreshTask.cancel();
+            reclaimRefreshTask = null;
+        }
         candidates.clear();
         regions.clear();
         queuedChunks.clear();
@@ -100,42 +109,56 @@ public final class BukkitCleanupCoordinator implements AutoCloseable {
     }
 
     private void scheduleScan() {
+        launchScan(false);
+    }
+
+    private void launchScan(boolean reclaimOnly) {
         if (safetyLatch.isTripped() || !scanRunning.compareAndSet(false, true)) {
             return;
         }
-        Map<String, String> worlds = snapshotWorlds();
-        plugin.getServer().getScheduler().runTaskAsynchronously(plugin, () -> scan(worlds));
+        Map<String, WorldSnapshot> worlds = snapshotWorlds();
+        plugin.getServer().getScheduler().runTaskAsynchronously(plugin, () -> scan(worlds, reclaimOnly));
     }
 
-    private Map<String, String> snapshotWorlds() {
-        Map<String, String> worlds = new HashMap<>();
+    private Map<String, WorldSnapshot> snapshotWorlds() {
+        Map<String, WorldSnapshot> worlds = new HashMap<>();
         for (String worldName : managedWorldNames) {
             World world = plugin.getServer().getWorld(worldName);
             if (world != null) {
-                worlds.put(worldName, world.getUID().toString());
+                worlds.put(worldName, new WorldSnapshot(world.getUID().toString(),
+                        world.getWorldFolder().toPath().toAbsolutePath().normalize()));
             }
         }
         return Map.copyOf(worlds);
     }
 
-    private void scan(Map<String, String> worlds) {
+    private void scan(Map<String, WorldSnapshot> worlds, boolean reclaimOnly) {
         List<CandidateWork> discoveredCandidates = new ArrayList<>();
         List<RegionWork> discoveredRegions = new ArrayList<>();
         try {
             Instant observedAt = Instant.now();
             Instant cutoff = observedAt.minus(Duration.ofDays(settings.untouchedRetentionDays()));
-            for (Map.Entry<String, String> world : worlds.entrySet()) {
-                List<CleanupCandidate> found = settings.dryRun()
-                        ? repository.findCleanupCandidates(world.getValue(), cutoff, settings.candidateBatchSize())
-                        : repository.reserveCleanupCandidates(
-                                world.getValue(), cutoff, settings.candidateBatchSize(), observedAt);
-                for (CleanupCandidate candidate : found) {
-                    discoveredCandidates.add(new CandidateWork(world.getKey(), candidate));
+            for (Map.Entry<String, WorldSnapshot> world : worlds.entrySet()) {
+                WorldSnapshot snapshot = world.getValue();
+                if (!reclaimOnly) {
+                    List<CleanupCandidate> found = settings.dryRun()
+                            ? repository.findCleanupCandidates(snapshot.uuid(), cutoff, settings.candidateBatchSize())
+                            : repository.reserveCleanupCandidates(
+                                    snapshot.uuid(), cutoff, settings.candidateBatchSize(), observedAt);
+                    for (CleanupCandidate candidate : found) {
+                        discoveredCandidates.add(new CandidateWork(world.getKey(), candidate));
+                    }
                 }
                 if (settings.physicalReclaim() && !settings.dryRun()) {
-                    for (RegionKey region : repository.findDeletedRegions(
-                            world.getValue(), settings.candidateBatchSize())) {
-                        discoveredRegions.add(new RegionWork(world.getKey(), region));
+                    List<RegionKey> regionKeys = repository.findDeletedRegions(
+                            snapshot.uuid(), settings.candidateBatchSize()).stream()
+                            .filter(region -> !queuedRegions.contains(region))
+                            .toList();
+                    if (!regionKeys.isEmpty()) {
+                        PreparedRegionReclaim prepared = service.prepareRegionReclaims(snapshot.folder(), regionKeys);
+                        for (RegionKey region : regionKeys) {
+                            discoveredRegions.add(new RegionWork(world.getKey(), region, prepared));
+                        }
                     }
                 }
             }
@@ -181,10 +204,14 @@ public final class BukkitCleanupCoordinator implements AutoCloseable {
         if (region != null) {
             queuedRegions.remove(region.region());
             try {
-                RegionReclaimResult result = service.reclaim(region.worldName(), region.region());
+                RegionReclaimResult result = service.reclaim(region.worldName(), region.region(), region.prepared());
                 if (result == RegionReclaimResult.RECLAIMED) {
                     physicallyReclaimed.incrementAndGet();
+                    if (!regions.isEmpty()) {
+                        scheduleReclaimRefresh();
+                    }
                 } else if (result == RegionReclaimResult.DEFERRED_OPEN
+                        || result == RegionReclaimResult.DEFERRED_CHANGED
                         || result == RegionReclaimResult.NOT_EMPTY) {
                     deferred.incrementAndGet();
                 } else if (result == RegionReclaimResult.UNSUPPORTED && settings.requireSupportedAdapter()) {
@@ -194,6 +221,27 @@ public final class BukkitCleanupCoordinator implements AutoCloseable {
                 safetyLatch.trip("frontier physical reclamation failed: " + exception.getClass().getSimpleName());
                 plugin.getLogger().log(Level.SEVERE, "Frontier physical reclamation failed closed", exception);
             }
+        }
+    }
+
+    private void scheduleReclaimRefresh() {
+        if (reclaimRefreshTask != null || safetyLatch.isTripped()) {
+            return;
+        }
+        reclaimRefreshTask = plugin.getServer().getScheduler().runTaskLater(plugin, this::refreshReclaimBacklog,
+                RECLAIM_REFRESH_TICKS);
+    }
+
+    private void refreshReclaimBacklog() {
+        reclaimRefreshTask = null;
+        if (safetyLatch.isTripped()) {
+            return;
+        }
+        if (!regions.isEmpty() || scanRunning.get()) {
+            // Drain old snapshots first; otherwise their keys would hide candidates from the refresh.
+            scheduleReclaimRefresh();
+        } else {
+            launchScan(true);
         }
     }
 
@@ -213,7 +261,10 @@ public final class BukkitCleanupCoordinator implements AutoCloseable {
         }
     }
 
-    private record RegionWork(String worldName, RegionKey region) {
+    private record WorldSnapshot(String uuid, Path folder) {
+    }
+
+    private record RegionWork(String worldName, RegionKey region, PreparedRegionReclaim prepared) {
         private RegionWork {
             Objects.requireNonNull(worldName, "worldName");
             Objects.requireNonNull(region, "region");

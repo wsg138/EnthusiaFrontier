@@ -6,5 +6,6 @@ public enum RegionReclaimResult {
     ABSENT,
     NOT_EMPTY,
     DEFERRED_OPEN,
+    DEFERRED_CHANGED,
     UNSUPPORTED
 }
