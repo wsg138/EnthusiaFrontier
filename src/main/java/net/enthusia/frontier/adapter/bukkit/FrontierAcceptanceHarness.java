@@ -20,6 +20,7 @@ import net.enthusia.frontier.application.FrontierTrackingService;
 import net.enthusia.frontier.application.MutationJournal;
 import net.enthusia.frontier.application.RegionReclaimResult;
 import net.enthusia.frontier.application.StorageReclaimPort;
+import net.enthusia.frontier.application.StorageReclaimPort.PreparedRegionReclaim;
 import net.enthusia.frontier.domain.ActivityKind;
 import net.enthusia.frontier.domain.ChunkKey;
 import net.enthusia.frontier.domain.CoreBoundaryPolicy;
@@ -292,9 +293,24 @@ public final class FrontierAcceptanceHarness {
     }
 
     private void verifyAfterIdle(CommandSender sender, World world, Properties state) {
+        RegionKey region = new RegionKey(
+                world.getUID().toString(), integer(state, "region-x"), integer(state, "region-z"));
+        Path folder = world.getWorldFolder().toPath();
+        plugin.getServer().getScheduler().runTaskAsynchronously(plugin, () -> {
+            try {
+                PreparedRegionReclaim prepared = storage.prepareRegionReclaims(folder, List.of(region));
+                plugin.getServer().getScheduler().runTask(plugin,
+                        () -> finishVerification(sender, world, state, region, prepared));
+            } catch (Exception exception) {
+                plugin.getServer().getScheduler().runTask(plugin,
+                        () -> fail(sender, "acceptance region inspection failed", exception));
+            }
+        });
+    }
+
+    private void finishVerification(
+            CommandSender sender, World world, Properties state, RegionKey region, PreparedRegionReclaim prepared) {
         try {
-            RegionKey region = new RegionKey(
-                    world.getUID().toString(), integer(state, "region-x"), integer(state, "region-z"));
             ChunkKey candidate = new ChunkKey(
                     world.getUID().toString(), integer(state, "candidate-x"), integer(state, "candidate-z"));
             ChunkKey protectedKey = new ChunkKey(
@@ -310,7 +326,7 @@ public final class FrontierAcceptanceHarness {
             }
 
             long beforePhysical = regionBytes(world, region);
-            RegionReclaimResult reclaim = storage.reclaimEmptyRegion(world.getName(), region);
+            RegionReclaimResult reclaim = prepared.reclaim(world.getName(), region);
             long afterPhysical = regionBytes(world, region);
             long afterLogical = longValue(state, "bytes-after-logical");
             if (reclaim != RegionReclaimResult.RECLAIMED && reclaim != RegionReclaimResult.ABSENT) {

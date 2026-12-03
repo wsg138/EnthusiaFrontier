@@ -1,5 +1,6 @@
 package net.enthusia.frontier.application;
 
+import java.nio.file.Path;
 import java.util.List;
 import net.enthusia.frontier.domain.ChunkKey;
 import net.enthusia.frontier.domain.RegionKey;
@@ -15,6 +16,17 @@ public interface StorageReclaimPort {
     void flushWorld(String worldName, String expectedWorldUuid) throws Exception;
 
     RegionReclaimResult reclaimEmptyRegion(String worldName, RegionKey region) throws Exception;
+
+    /** Prepares an immutable, candidate-scoped inspection using only filesystem data off-thread. */
+    default PreparedRegionReclaim prepareRegionReclaims(Path worldFolder, List<RegionKey> candidates) throws Exception {
+        return this::reclaimEmptyRegion;
+    }
+
+    @FunctionalInterface
+    interface PreparedRegionReclaim {
+        /** Revalidation and any unlink must run on the server thread. */
+        RegionReclaimResult reclaim(String worldName, RegionKey region) throws Exception;
+    }
 
     boolean primaryChunkDataPresent(String worldName, ChunkKey key) throws Exception;
 
