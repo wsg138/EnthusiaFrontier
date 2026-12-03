@@ -55,7 +55,11 @@ final class RegionDirectorySnapshot {
         if (directory != null) {
             try (DirectoryStream<Path> entries = Files.newDirectoryStream(folder)) {
                 for (Path entry : entries) {
-                    String name = entry.getFileName().toString();
+                    Path fileName = entry.getFileName();
+                    if (fileName == null) {
+                        throw new IOException("region directory entry has no filename");
+                    }
+                    String name = fileName.toString();
                     Matcher container = REGION_CONTAINER.matcher(name);
                     if (container.matches() && !name.equals(container.group(1) + "mca")) {
                         RegionKey candidate = byPrefix.get(container.group(1));
