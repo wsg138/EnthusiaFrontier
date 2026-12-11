@@ -22,7 +22,8 @@ TOKEN = "I_UNDERSTAND_DISPOSABLE_WORLD"
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--server-dir", type=Path, required=True)
+    parser.add_argument("--server-dir", type=Path, required=True,
+                        help="new disposable directory to create inside an existing parent")
     parser.add_argument("--paper-jar", type=Path, required=True)
     parser.add_argument("--plugin-jar", type=Path, required=True)
     parser.add_argument("--java", default="java")
@@ -30,9 +31,16 @@ def parse_args() -> argparse.Namespace:
 
 
 def configure(server: Path, paper: Path, plugin: Path) -> Path:
-    server.mkdir(parents=True, exist_ok=True)
+    # Claim a fresh leaf atomically. Never configure, empty or boot an existing
+    # server directory, even if it looks like a previous test run.
+    try:
+        server.mkdir(mode=0o700)
+    except FileExistsError as exc:
+        raise FileExistsError(
+            f"Refusing existing --server-dir {server}; choose a new disposable directory."
+        ) from exc
     plugins = server / "plugins"
-    plugins.mkdir(parents=True, exist_ok=True)
+    plugins.mkdir()
     shutil.copy2(paper, server / "paper.jar")
     target_plugin = plugins / "EnthusiaFrontier.jar"
     shutil.copy2(plugin, target_plugin)
@@ -182,7 +190,8 @@ def main() -> int:
     args = parse_args()
     paper = args.paper_jar.resolve()
     plugin = args.plugin_jar.resolve()
-    server = args.server_dir.resolve()
+    # Preserve the final path component so mkdir also rejects dangling symlinks.
+    server = args.server_dir.absolute()
     if not paper.is_file() or not plugin.is_file():
         raise FileNotFoundError("Paper or Frontier JAR is missing")
     configure(server, paper, plugin)
