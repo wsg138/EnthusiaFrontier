@@ -13,17 +13,27 @@ final class ChallengeSignalListenerTest {
     @Test
     void completeNetheriteSetDoesNotDependOnArmorSlots() {
         assertTrue(ChallengeSignalListener.hasCompleteNetheriteSet(List.of(
-                new ItemStack(Material.NETHERITE_BOOTS),
-                new ItemStack(Material.NETHERITE_HELMET),
-                new ItemStack(Material.NETHERITE_LEGGINGS),
-                new ItemStack(Material.NETHERITE_CHESTPLATE))));
+                item(Material.NETHERITE_BOOTS),
+                item(Material.NETHERITE_HELMET),
+                item(Material.NETHERITE_LEGGINGS),
+                item(Material.NETHERITE_CHESTPLATE))));
     }
 
     @Test
     void incompleteNetheriteSetDoesNotClaim() {
         assertFalse(ChallengeSignalListener.hasCompleteNetheriteSet(List.of(
-                new ItemStack(Material.NETHERITE_HELMET),
-                new ItemStack(Material.NETHERITE_LEGGINGS),
-                new ItemStack(Material.NETHERITE_CHESTPLATE))));
+                item(Material.NETHERITE_HELMET),
+                item(Material.NETHERITE_LEGGINGS),
+                item(Material.NETHERITE_CHESTPLATE))));
+    }
+
+    // The set predicate reads only material; real ItemStack construction needs a running Paper registry.
+    private static ItemStack item(Material material) {
+        return new ItemStack() {
+            @Override
+            public Material getType() {
+                return material;
+            }
+        };
     }
 }
