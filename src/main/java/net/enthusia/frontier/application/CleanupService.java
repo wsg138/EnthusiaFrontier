@@ -48,7 +48,7 @@ public final class CleanupService {
         this.journal = Objects.requireNonNull(journal, "journal");
         this.safetyLatch = Objects.requireNonNull(safetyLatch, "safetyLatch");
         this.environment = Objects.requireNonNull(environment, "environment");
-        this.storage = Objects.requireNonNull(storage, "storage");
+        this.storage = settings.dryRun() ? null : Objects.requireNonNull(storage, "storage");
         this.clock = Objects.requireNonNull(clock, "clock");
         this.auditSink = Objects.requireNonNull(auditSink, "auditSink");
         this.deletedChunkSink = Objects.requireNonNull(deletedChunkSink, "deletedChunkSink");
@@ -75,6 +75,10 @@ public final class CleanupService {
             auditDecision(worldName, candidate, "protected", "player_activity");
             return CleanupResult.PROTECTED;
         }
+        if (environment.isClaimed(key)) {
+            auditDecision(worldName, candidate, "protected", "land_claim");
+            return CleanupResult.PROTECTED;
+        }
         if (!environment.isSafeToClear(worldName, key, settings.minPlayerDistanceChunks())) {
             auditDecision(worldName, candidate, "deferred", "environment_not_safe");
             return CleanupResult.DEFERRED;
@@ -82,6 +86,10 @@ public final class CleanupService {
         if (settings.dryRun()) {
             auditDecision(worldName, candidate, "dry_run", "eligible");
             return CleanupResult.DRY_RUN;
+        }
+        if (!storage.isStorageIdle(worldName, key)) {
+            auditDecision(worldName, candidate, "deferred", "pending_storage_activity");
+            return CleanupResult.DEFERRED;
         }
         if (!candidate.hasReclaimIntent()) {
             safetyLatch.trip("destructive cleanup candidate lacked durable reclaim intent");
